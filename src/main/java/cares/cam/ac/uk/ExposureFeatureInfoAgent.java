@@ -88,6 +88,15 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
                 status = Response.Status.UNAUTHORIZED.getStatusCode();
                 resp.setHeader("WWW-Authenticate", "Bearer");
                 response.put("error", e.getMessage());
+            } catch (QueryClient.SparqlQueryException e) {
+                LOGGER.error("SPARQL query failed for {}", req.getServletPath(), e);
+                status = HttpServletResponse.SC_BAD_GATEWAY;
+                if (TIMELINE_ROUTE.equals(req.getServletPath())) {
+                    response.put("error", "Timeline query failed before all data could be retrieved")
+                            .put("incomplete", true);
+                } else {
+                    response.put("error", "Dataset query failed");
+                }
             } catch (IllegalArgumentException e) {
                 status = Response.Status.BAD_REQUEST.getStatusCode();
                 response.put("error", e.getMessage());

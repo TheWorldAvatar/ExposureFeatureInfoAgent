@@ -1,10 +1,20 @@
 package cares.cam.ac.uk;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -18,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -28,6 +39,7 @@ import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.apache.logging.log4j.Logger;
+import org.apache.jena.sparql.engine.http.QueryExceptionHTTP;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.sparqlbuilder.constraint.Expressions;
 import org.eclipse.rdf4j.sparqlbuilder.core.Prefix;
@@ -51,6 +63,7 @@ import com.cmclinnovations.stack.clients.rdf4j.Rdf4jClient;
 import cares.cam.ac.uk.classes.CalculationMethod;
 import cares.cam.ac.uk.classes.ExposureResult;
 import uk.ac.cam.cares.jps.base.derivation.ValuesPattern;
+import uk.ac.cam.cares.jps.base.exception.JPSRuntimeException;
 import uk.ac.cam.cares.jps.base.query.RemoteStoreClient;
 import uk.ac.cam.cares.jps.base.query.RemoteRDBStoreClient;
 import uk.ac.cam.cares.jps.base.timeseries.TimeSeriesClientFactory;
@@ -102,12 +115,12 @@ public class QueryClient {
                 ? "VALUES ?dataset { " + DictionaryMetadata.iri(request.getString("datasetIri")) + " }"
                 : "?dataset ?nameProperty ?name . VALUES ?nameProperty { <http://www.w3.org/2000/01/rdf-schema#label> <http://purl.org/dc/terms/title> } FILTER(STR(?name) = "
                     + DictionaryMetadata.literal(name.isEmpty() ? config.getString("datasetName") : name) + ")";
-        JSONArray datasets = dictionaryStore().executeQuery("SELECT DISTINCT ?dataset WHERE { ?dataset a <http://www.w3.org/ns/dcat#Dataset> . " + selector + " }");
+        JSONArray datasets = executeSparqlQuery(dictionaryStore(), "SELECT DISTINCT ?dataset WHERE { ?dataset a <http://www.w3.org/ns/dcat#Dataset> . " + selector + " }");
         if (datasets.length() != 1) throw new IllegalArgumentException("Expected exactly one dataset in kb; candidates: " + datasets);
         String dataset = datasets.getJSONObject(0).getString("dataset");
         JSONObject existing = DictionaryMetadata.read(dictionaryStore(), dataset);
         if (existing != null && !existing.similar(config)) throw new IllegalArgumentException("Conflicting naming metadata already exists for " + dataset);
-        JSONArray rows = ontopClient.executeQuery("SELECT DISTINCT ?calculation WHERE { ?derivation <https://www.theworldavatar.com/kg/ontoexposure/hasExposureDataset> "
+        JSONArray rows = executeSparqlQuery(ontopClient, "SELECT DISTINCT ?calculation WHERE { ?derivation <https://www.theworldavatar.com/kg/ontoexposure/hasExposureDataset> "
                 + DictionaryMetadata.iri(dataset) + " . ?result <https://www.theworldavatar.com/kg/ontoderivation/belongsTo> ?derivation ; <https://www.theworldavatar.com/kg/ontoexposure/hasCalculationMethod> ?calculation . }");
         Map<String, CalculationMethod> methods = new HashMap<>();
         for (Object item : rows) { String id = ((JSONObject) item).getString("calculation"); methods.put(id, new CalculationMethod(id)); }
@@ -191,7 +204,7 @@ public class QueryClient {
     }
 
     JSONArray getDatasets(String rdfType) {
-        return federateClient.executeQuery(buildDatasetsQuery(rdfType));
+        return executeSparqlQuery(federateClient, buildDatasetsQuery(rdfType));
     }
 
     static String buildDatasetsQuery(String rdfType) {
@@ -246,7 +259,7 @@ public class QueryClient {
         query.where(gp1, gp2, percentilePattern).select(exposureValueVar, exposure, calculation, unitVar, percentileVar).prefix(
                 PREFIX_DERIVATION, PREFIX_EXPOSURE).distinct();
 
-        JSONArray queryResult = ontopClient.executeQuery(query.getQueryString());
+        JSONArray queryResult = executeSparqlQuery(ontopClient, query.getQueryString());
 
         Map<String, CalculationMethod> calculationMap = new HashMap<>();
         Set<String> exposureSet = new HashSet<>();
@@ -524,9 +537,9 @@ public class QueryClient {
 
         JSONArray queryResult;
         if (Config.NAMESPACE != null) {
-            queryResult = blazegraphClient.executeQuery(query.getQueryString());
+            queryResult = executeSparqlQuery(blazegraphClient, query.getQueryString());
         } else {
-            queryResult = federateClient.executeQuery(query.getQueryString());
+            queryResult = executeSparqlQuery(federateClient, query.getQueryString());
         }
 
         Set<String> queriedCalc = new HashSet<>();
@@ -575,7 +588,7 @@ public class QueryClient {
 
         query.where(exposureVar.has(RDFS.LABEL, labelVar), valuesPattern);
 
-        JSONArray queryResult = federateClient.executeQuery(query.getQueryString());
+        JSONArray queryResult = executeSparqlQuery(federateClient, query.getQueryString());
 
         Map<String, String> exposureMap = new HashMap<>();
         for (int i = 0; i < queryResult.length(); i++) {
@@ -651,7 +664,7 @@ public class QueryClient {
         }
 
         LOGGER.info("Executing time series query");
-        JSONArray queryResult = federateClient.executeQuery(query1);
+        JSONArray queryResult = executeSparqlQuery(federateClient, query1);
 
         if (queryResult.isEmpty()) {
             return new JSONObject();
@@ -678,7 +691,7 @@ public class QueryClient {
         }
 
         LOGGER.info("Executing query to get metadata of results");
-        JSONArray queryResult2 = federateClient.executeQuery(query2);
+        JSONArray queryResult2 = executeSparqlQuery(federateClient, query2);
 
         if (queryResult2.length() != resultToValueMap.keySet().size()) {
             throw new RuntimeException("Unexpected query result size");
@@ -727,7 +740,7 @@ public class QueryClient {
         query.where(Rdf.iri(trajectoryIri).has(HAS_TIME_SERIES, timeseriesVar),
                 tripVar.has(HAS_TIME_SERIES, timeseriesVar).andIsA(TRIP)).prefix(PREFIX_TIMESERIES, PREFIX_EXPOSURE);
 
-        JSONArray queryResult = federateClient.executeQuery(query.getQueryString());
+        JSONArray queryResult = executeSparqlQuery(federateClient, query.getQueryString());
 
         if (queryResult.isEmpty()) {
             return null;
@@ -750,7 +763,7 @@ public class QueryClient {
                 Rdf.iri(person).has(Rdf.iri("https://www.theworldavatar.com/kg/sensorloggerapp/hasA"), device),
                 device.has(Rdf.iri("https://saref.etsi.org/core/consistsOf"), sensor),
                 sensor.has(Rdf.iri("https://www.theworldavatar.com/kg/ontodevice/hasGeoLocation"), point));
-        JSONArray points = federateClient.executeQuery(ownership.getQueryString());
+        JSONArray points = executeSparqlQuery(federateClient, ownership.getQueryString());
         boolean needsTimeClass = isNonNumericBound(lower) || isNonNumericBound(upper);
         String timeClass = needsTimeClass && !points.isEmpty()
                 ? getTimeClass(points.getJSONObject(0).getString("point"))
@@ -775,8 +788,7 @@ public class QueryClient {
             String query;
             if (labelled) {
                 query = template.replace("[TRIP_IRI]", measures.getString("trip"))
-                        .replace("[SESSION_IRI]", measures.getString("session"))
-                        .replace("[FILTER]", buildTimeFilter(lowerBound, upperBound));
+                        .replace("[SESSION_IRI]", measures.getString("session"));
             } else {
                 query = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> "
                         + "PREFIX time: <http://www.w3.org/2006/time#> "
@@ -785,9 +797,9 @@ public class QueryClient {
                         + "?observation timeseries:observationOf " + Rdf.iri(pointIri).getQueryString() + " . "
                         + "OPTIONAL { ?observation time:hasTime/time:inXSDDateTime ?timestamp . } "
                         + "OPTIONAL { ?observation time:hasTime/time:inTimePosition/time:numericPosition ?time_number . } "
-                        + buildTimeFilter(lowerBound, upperBound) + " }";
+                        + "[FILTER] }";
             }
-            JSONArray rows = federateClient.executeQuery(query);
+            JSONArray rows = fetchTimelineObservations(federateClient::executeQuery, query, lowerBound, upperBound);
             if (!rows.isEmpty()) {
                 if (hasTrips != null && hasTrips != labelled) {
                     throw new IllegalArgumentException("Trajectory sources must either all have trip labels or all omit them");
@@ -816,6 +828,144 @@ public class QueryClient {
         return groups;
     }
 
+    static JSONArray fetchTimelineObservations(Function<String, JSONArray> execute, String template,
+            TimeBound lower, TimeBound upper) {
+        String query = template.replace("[FILTER]", buildTimeFilter(lower, upper));
+        try {
+            return execute.apply(query);
+        } catch (JPSRuntimeException | QueryExceptionHTTP error) {
+            if (!isTimelineRangeFailure(error)) {
+                throw new TimelineQueryException(error);
+            }
+            LOGGER.warn("Timeline observation query interrupted; recovering with smaller time ranges");
+            try {
+                if (lower != null && !lower.numeric) lower = rangeBound(lower.timestamp.toString(), false);
+                if (upper != null && !upper.numeric) upper = rangeBound(upper.timestamp.toString(), false);
+                if (lower == null || upper == null) {
+                    String extremaQuery = query.replaceFirst("SELECT DISTINCT [^{]+WHERE",
+                            "SELECT (MIN(?timestamp) AS ?minTimestamp) (MAX(?timestamp) AS ?maxTimestamp) "
+                            + "(MIN(?time_number) AS ?minNumber) (MAX(?time_number) AS ?maxNumber) WHERE");
+                    JSONObject extrema = retrySparqlQuery(execute, extremaQuery).optJSONObject(0);
+                    TimeBound supplied = lower != null ? lower : upper;
+                    boolean numeric = supplied != null ? supplied.numeric : extrema != null && extrema.has("minNumber");
+                    String suffix = numeric ? "Number" : "Timestamp";
+                    if (extrema == null || !extrema.has("min" + suffix) || !extrema.has("max" + suffix)) {
+                        throw new IllegalStateException("Cannot split timeline query without usable time bounds", error);
+                    }
+                    if (lower == null) lower = rangeBound(extrema.getString("min" + suffix), numeric);
+                    if (upper == null) upper = rangeBound(extrema.getString("max" + suffix), numeric);
+                }
+                JSONArray rows = new JSONArray();
+                splitTimelineRange(execute, template, lower, upper, true, 0, rows, error);
+                return rows;
+            } catch (RuntimeException recoveryError) {
+                throw new TimelineQueryException(recoveryError);
+            }
+        }
+    }
+
+    private static void splitTimelineRange(Function<String, JSONArray> execute, String template,
+            TimeBound lower, TimeBound upper, boolean inclusiveUpper,
+            int depth, JSONArray rows, RuntimeException failure) {
+        if (depth >= 12) {
+            throw new IllegalStateException("Timeline time-range recovery reached its depth limit", failure);
+        }
+        TimeBound midpoint = lower.midpoint(upper);
+        if (lower.compareTo(midpoint) >= 0 || midpoint.compareTo(upper) >= 0) {
+            throw new IllegalStateException("Timeline time range cannot be split further", failure);
+        }
+        fetchTimelineRange(execute, template, lower, midpoint, false, depth + 1, rows);
+        fetchTimelineRange(execute, template, midpoint, upper, inclusiveUpper, depth + 1, rows);
+    }
+
+    private static void fetchTimelineRange(Function<String, JSONArray> execute, String template,
+            TimeBound lower, TimeBound upper, boolean inclusiveUpper,
+            int depth, JSONArray rows) {
+        JSONArray batch;
+        try {
+            batch = execute.apply(template.replace("[FILTER]", buildTimeFilter(lower, upper, inclusiveUpper)));
+        } catch (JPSRuntimeException | QueryExceptionHTTP error) {
+            if (!isTimelineRangeFailure(error)) throw error;
+            splitTimelineRange(execute, template, lower, upper, inclusiveUpper, depth, rows, error);
+            return;
+        }
+        for (Object row : batch) rows.put(row);
+    }
+
+    private static boolean isTimelineRangeFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof EOFException || cause instanceof SocketTimeoutException
+                    || cause instanceof HttpTimeoutException) return true;
+            String detail = cause instanceof QueryExceptionHTTP ? ((QueryExceptionHTTP) cause).getResponse() : null;
+            String message = cause instanceof JPSRuntimeException ? "" : String.valueOf(cause.getMessage());
+            String reason = (message + " " + detail).toLowerCase(Locale.ROOT);
+            for (String marker : List.of("eofexception", "end of input", "timed out", "timeout", "connection reset",
+                    "premature end", "incomplete read", "unterminated string")) {
+                if (reason.contains(marker)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static TimeBound rangeBound(String value, boolean numeric) {
+        if (numeric) return TimeBound.numeric(value);
+        TemporalAccessor parsed = DateTimeFormatter.ISO_DATE_TIME.parse(value);
+        return new TimeBound(null, parsed.isSupported(ChronoField.OFFSET_SECONDS)
+                ? OffsetDateTime.from(parsed) : LocalDateTime.from(parsed));
+    }
+
+    static JSONArray executeSparqlQuery(RemoteStoreClient store, String query) {
+        return retrySparqlQuery(store::executeQuery, query);
+    }
+
+    static JSONArray retrySparqlQuery(Function<String, JSONArray> execute, String query) {
+        final int maxAttempts = 3;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return execute.apply(query);
+            } catch (RuntimeException error) {
+                if (attempt == maxAttempts || !isRetryableSparqlFailure(error)) {
+                    throw new SparqlQueryException(error);
+                }
+                LOGGER.warn("SPARQL query failed on attempt {} of {}; retrying", attempt, maxAttempts);
+                try {
+                    Thread.sleep(250L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new SparqlQueryException(interrupted);
+                }
+            }
+        }
+    }
+
+    private static boolean isRetryableSparqlFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof QueryExceptionHTTP) {
+                int status = ((QueryExceptionHTTP) cause).getStatusCode();
+                if (status >= 400) {
+                    return status == 500 || status == 502 || status == 503 || status == 504;
+                }
+            }
+            if (cause instanceof EOFException || cause instanceof SocketException
+                    || cause instanceof SocketTimeoutException || cause instanceof HttpTimeoutException) {
+                return true;
+            }
+        }
+        return isTimelineRangeFailure(error);
+    }
+
+    static class SparqlQueryException extends RuntimeException {
+        SparqlQueryException(Throwable cause) {
+            super(cause);
+        }
+    }
+
+    static class TimelineQueryException extends SparqlQueryException {
+        TimelineQueryException(Throwable cause) {
+            super(cause);
+        }
+    }
+
     private JSONObject getTimelineMeasures(String pointIri) {
         String query = "SELECT DISTINCT ?trip ?session WHERE { "
                 + Rdf.iri(pointIri).getQueryString()
@@ -824,7 +974,7 @@ public class QueryClient {
                 + "a <https://www.theworldavatar.com/kg/ontoexposure/Trip> . "
                 + "OPTIONAL { ?session <https://www.theworldavatar.com/kg/ontotimeseries/hasTimeSeries> ?ts ; "
                 + "a <https://www.theworldavatar.com/kg/ontodevice/SessionID> . } } }";
-        JSONArray result = federateClient.executeQuery(query);
+        JSONArray result = executeSparqlQuery(federateClient, query);
         if (result.length() != 1) {
             throw new IllegalStateException("Timeline trajectory has missing or ambiguous measures: " + pointIri);
         }
@@ -866,7 +1016,7 @@ public class QueryClient {
         query.select(timeClass).where(
                 Rdf.iri(pointIri).has(HAS_TIME_SERIES, timeSeries),
                 timeSeries.has(HAS_TIME_CLASS, timeClass)).prefix(PREFIX_TIMESERIES).distinct();
-        JSONArray result = federateClient.executeQuery(query.getQueryString());
+        JSONArray result = executeSparqlQuery(federateClient, query.getQueryString());
         if (result.length() != 1) {
             throw new IllegalStateException("Point IRI must declare exactly one time class: " + pointIri);
         }
@@ -874,6 +1024,10 @@ public class QueryClient {
     }
 
     private static String buildTimeFilter(TimeBound lower, TimeBound upper) {
+        return buildTimeFilter(lower, upper, true);
+    }
+
+    private static String buildTimeFilter(TimeBound lower, TimeBound upper, boolean inclusiveUpper) {
         if (lower == null && upper == null) {
             return "";
         }
@@ -884,7 +1038,7 @@ public class QueryClient {
             conditions.add(variable + " >= " + lower.sparqlValue());
         }
         if (upper != null) {
-            conditions.add(variable + " <= " + upper.sparqlValue());
+            conditions.add(variable + (inclusiveUpper ? " <= " : " < ") + upper.sparqlValue());
         }
         return "FILTER (" + String.join(" && ", conditions) + ")";
     }
@@ -955,7 +1109,7 @@ public class QueryClient {
             throw new IllegalStateException("Failed to read trip_groups_query.sparql", e);
         }
         // The SPARQL filter is inclusive and uses the native numeric representation.
-        JSONArray groups = groupTripObservations(federateClient.executeQuery(query), true);
+        JSONArray groups = groupTripObservations(executeSparqlQuery(federateClient, query), true);
         for (int i = 0; i < groups.length(); i++) {
             JSONObject group = groups.getJSONObject(i);
             NativeTime sampleTime = NativeTime.fromJson(group.getJSONObject("sample_time"));
@@ -1048,7 +1202,7 @@ public class QueryClient {
         return groups;
     }
 
-    private static final class TimeBound implements Comparable<TimeBound> {
+    static final class TimeBound implements Comparable<TimeBound> {
         private final boolean numeric;
         private final BigDecimal number;
         private final Object timestamp;
@@ -1086,8 +1240,22 @@ public class QueryClient {
         }
 
         String sparqlValue() {
-            return numeric ? "\"" + number.toPlainString() + "\"^^xsd:double"
-                    : "\"" + escapeSparql(timestamp.toString()) + "\"^^xsd:dateTime";
+            if (numeric) return "\"" + number.toPlainString() + "\"^^xsd:double";
+            String lexical = timestamp instanceof LocalDateTime || timestamp instanceof OffsetDateTime
+                    ? DateTimeFormatter.ISO_DATE_TIME.format((TemporalAccessor) timestamp) : timestamp.toString();
+            return "\"" + escapeSparql(lexical) + "\"^^xsd:dateTime";
+        }
+
+        TimeBound midpoint(TimeBound upper) {
+            if (numeric) {
+                return new TimeBound(number.add(upper.number).divide(BigDecimal.valueOf(2)), null);
+            }
+            if (timestamp instanceof OffsetDateTime) {
+                OffsetDateTime start = (OffsetDateTime) timestamp;
+                return new TimeBound(null, start.plus(Duration.between(start, (OffsetDateTime) upper.timestamp).dividedBy(2)));
+            }
+            LocalDateTime start = (LocalDateTime) timestamp;
+            return new TimeBound(null, start.plus(Duration.between(start, (LocalDateTime) upper.timestamp).dividedBy(2)));
         }
 
         @Override
