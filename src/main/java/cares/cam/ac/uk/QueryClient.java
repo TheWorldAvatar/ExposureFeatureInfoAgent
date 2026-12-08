@@ -4,12 +4,14 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
@@ -28,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -67,6 +70,8 @@ import uk.ac.cam.cares.jps.base.exception.JPSRuntimeException;
 import uk.ac.cam.cares.jps.base.query.RemoteStoreClient;
 import uk.ac.cam.cares.jps.base.query.RemoteRDBStoreClient;
 import uk.ac.cam.cares.jps.base.timeseries.TimeSeriesClientFactory;
+import uk.ac.cam.cares.jps.base.timeseries.TimeSeries;
+import uk.ac.cam.cares.jps.base.timeseries.TimeSeriesClient;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.logging.log4j.LogManager;
@@ -101,6 +106,12 @@ public class QueryClient {
     }
 
     RemoteStoreClient federateClient;
+    private final Map<String, JSONObject> timelineMeasuresByPoint = new ConcurrentHashMap<>();
+    private final Map<String, String> timeClassesByPoint = new ConcurrentHashMap<>();
+    private final Map<String, List<JSONObject>> calculationPropertiesByIri = new ConcurrentHashMap<>();
+    private record ResultMetadataKey(String pointIri, String resultIri) {}
+    private final Map<ResultMetadataKey, JSONObject> resultMetadataCache = new ConcurrentHashMap<>();
+    private TimeSeriesClient<Object> sqlTimelineClient;
     private RemoteStoreClient dictionaryStore;
 
     private RemoteStoreClient dictionaryStore() {
@@ -514,56 +525,65 @@ public class QueryClient {
     void setCalculationProperties(Map<String, CalculationMethod> calculationMap) {
         SelectQuery query = Queries.SELECT();
 
-        Variable calculation = query.var();
-        Variable calculationType = query.var();
-        Variable columnNameVar = query.var();
-        Variable distanceVar = query.var();
-        Variable datasetFilter = query.var();
-        Variable filterColumnVar = query.var();
-        Variable filterValueVar = query.var();
+        Variable calculation = SparqlBuilder.var("calculation");
+        Variable calculationType = SparqlBuilder.var("calculationType");
+        Variable columnNameVar = SparqlBuilder.var("columnName");
+        Variable distanceVar = SparqlBuilder.var("distance");
+        Variable datasetFilter = SparqlBuilder.var("datasetFilter");
+        Variable filterColumnVar = SparqlBuilder.var("filterColumn");
+        Variable filterValueVar = SparqlBuilder.var("filterValue");
 
-        ValuesPattern vPattern = new ValuesPattern(calculation,
-                calculationMap.keySet().stream().map(k -> Rdf.iri(k)).collect(Collectors.toList()));
-
-        GraphPattern gp1 = calculation.isA(calculationType);
-        GraphPattern gp2 = calculation.has(HAS_DISTANCE, distanceVar).optional();
-
-        GraphPattern gp3 = GraphPatterns.and(calculation.has(HAS_DATASET_FILTER, datasetFilter),
-                datasetFilter.has(HAS_FILTER_COLUMN, filterColumnVar).andHas(HAS_FILTER_VALUE, filterValueVar))
-                .optional();
-
-        GraphPattern columnNamePattern = calculation.has(HAS_COLUMN_NAME, columnNameVar).optional();
-        query.where(gp1, gp2, gp3, columnNamePattern, vPattern).prefix(PREFIX_EXPOSURE).distinct();
-
-        JSONArray queryResult;
-        if (Config.NAMESPACE != null) {
-            queryResult = executeSparqlQuery(blazegraphClient, query.getQueryString());
-        } else {
-            queryResult = executeSparqlQuery(federateClient, query.getQueryString());
+        Map<String, List<JSONObject>> properties = new HashMap<>();
+        List<String> missing = new ArrayList<>();
+        for (String iri : calculationMap.keySet()) {
+            List<JSONObject> cached = calculationPropertiesByIri.get(iri);
+            if (cached == null) {
+                missing.add(iri);
+            } else {
+                properties.put(iri, cached);
+            }
+        }
+        if (!missing.isEmpty()) {
+            ValuesPattern vPattern = new ValuesPattern(calculation,
+                    missing.stream().map(Rdf::iri).collect(Collectors.toList()));
+            GraphPattern filters = GraphPatterns.and(calculation.has(HAS_DATASET_FILTER, datasetFilter),
+                    datasetFilter.has(HAS_FILTER_COLUMN, filterColumnVar).andHas(HAS_FILTER_VALUE, filterValueVar))
+                    .optional();
+            query.where(calculation.isA(calculationType), calculation.has(HAS_DISTANCE, distanceVar).optional(),
+                    filters, calculation.has(HAS_COLUMN_NAME, columnNameVar).optional(), vPattern)
+                    .prefix(PREFIX_EXPOSURE).distinct();
+            RemoteStoreClient store = Config.NAMESPACE != null ? blazegraphClient : federateClient;
+            JSONArray rows = executeSparqlQuery(store, query.getQueryString());
+            Map<String, List<JSONObject>> fetched = new HashMap<>();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                fetched.computeIfAbsent(row.getString(calculation.getVarName()), ignored -> new ArrayList<>()).add(row);
+            }
+            fetched.forEach((iri, rowsForIri) -> properties.put(iri,
+                    calculationPropertiesByIri.computeIfAbsent(iri, ignored -> List.copyOf(rowsForIri))));
         }
 
-        Set<String> queriedCalc = new HashSet<>();
+        List<JSONObject> queryResult = properties.values().stream().flatMap(List::stream).collect(Collectors.toList());
 
-        for (int i = 0; i < queryResult.length(); i++) {
-            String calculationIri = queryResult.getJSONObject(i).getString(calculation.getVarName());
-            queriedCalc.add(calculationIri);
-            String calcType = queryResult.getJSONObject(i).getString(calculationType.getVarName());
+        for (JSONObject row : queryResult) {
+            String calculationIri = row.getString(calculation.getVarName());
+            String calcType = row.getString(calculationType.getVarName());
             calculationMap.get(calculationIri).addRdfType(calcType);
             calcType = calcType.substring(calcType.lastIndexOf('/') + 1);
             calculationMap.get(calculationIri).setName(formatCalculationLabel(calcType));
-            if (queryResult.getJSONObject(i).has(columnNameVar.getVarName())) {
+            if (row.has(columnNameVar.getVarName())) {
                 calculationMap.get(calculationIri).setColumnName(
-                        queryResult.getJSONObject(i).getString(columnNameVar.getVarName()));
+                        row.getString(columnNameVar.getVarName()));
             }
 
-            if (queryResult.getJSONObject(i).has(distanceVar.getVarName())) {
-                double distance = queryResult.getJSONObject(i).getDouble(distanceVar.getVarName());
+            if (row.has(distanceVar.getVarName())) {
+                double distance = row.getDouble(distanceVar.getVarName());
                 calculationMap.get(calculationIri).setDistance(distance);
             }
 
-            if (queryResult.getJSONObject(i).has(datasetFilter.getVarName())) {
-                String filterColumn = queryResult.getJSONObject(i).getString(filterColumnVar.getVarName());
-                String filterValue = queryResult.getJSONObject(i).getString(filterValueVar.getVarName());
+            if (row.has(datasetFilter.getVarName())) {
+                String filterColumn = row.getString(filterColumnVar.getVarName());
+                String filterValue = row.getString(filterValueVar.getVarName());
 
                 calculationMap.get(calculationIri).setDatasetFilter(filterColumn, filterValue);
             }
@@ -571,11 +591,11 @@ public class QueryClient {
 
         // this should not be needed unless previously there are deleted calculations
         // from blazegraph and the corresponding results are not removed from postgis
-        if (queriedCalc.size() != calculationMap.size()) {
+        if (properties.size() != calculationMap.size()) {
             LOGGER.warn("Some calculation instances in the exposure_results table are not present in the triple store");
         }
 
-        calculationMap.keySet().retainAll(queriedCalc);
+        calculationMap.keySet().retainAll(properties.keySet());
     }
 
     Map<String, String> getExposureName(Set<String> exposureSet) {
@@ -628,6 +648,10 @@ public class QueryClient {
     }
 
     private JSONObject getResultsTrajectory(String iri, Integer tripIndex, NativeTime time) {
+        return getResultsTrajectory(iri, tripIndex, time, true);
+    }
+
+    private JSONObject getResultsTrajectory(String iri, Integer tripIndex, NativeTime time, boolean useDictionary) {
         // split into two queries due to performance issues
         // first query focuses more on time series data
         // second query gets the metadata of the results
@@ -666,10 +690,6 @@ public class QueryClient {
         LOGGER.info("Executing time series query");
         JSONArray queryResult = executeSparqlQuery(federateClient, query1);
 
-        if (queryResult.isEmpty()) {
-            return new JSONObject();
-        }
-
         Map<String, Double> resultToValueMap = new HashMap<>();
 
         for (int i = 0; i < queryResult.length(); i++) {
@@ -678,30 +698,18 @@ public class QueryClient {
             double exposureValue = queryResult.getJSONObject(i).getDouble("val");
             resultToValueMap.put(resultIri, exposureValue);
         }
+        return formatTrajectoryResults(iri, resultToValueMap, useDictionary);
+    }
 
-        ValuesPattern values = new ValuesPattern(SparqlBuilder.var("result"),
-                resultToValueMap.keySet().stream().map(r -> Rdf.iri(r)).collect(Collectors.toList()));
-
-        String query2;
-        try (InputStream is = QueryClient.class.getResourceAsStream("result_query.sparql")) {
-            query2 = IOUtils.toString(is, StandardCharsets.UTF_8).replace("[VALUES_CLAUSE]", values.getQueryString())
-                    .replace("[SUBJECT]", iri);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+    private JSONObject formatTrajectoryResults(String iri, Map<String, Double> resultToValueMap, boolean useDictionary) {
+        if (resultToValueMap.isEmpty()) {
+            return new JSONObject();
         }
-
-        LOGGER.info("Executing query to get metadata of results");
-        JSONArray queryResult2 = executeSparqlQuery(federateClient, query2);
-
-        if (queryResult2.length() != resultToValueMap.keySet().size()) {
-            throw new RuntimeException("Unexpected query result size");
-        }
-
+        List<JSONObject> metadataRows = getTrajectoryResultMetadata(iri, resultToValueMap.keySet());
         Map<String, CalculationMethod> calculations = new HashMap<>();
         Map<String, String> datasets = new HashMap<>();
         List<ExposureResult> results = new ArrayList<>();
-        for (int i = 0; i < queryResult2.length(); i++) {
-            JSONObject row = queryResult2.getJSONObject(i);
+        for (JSONObject row : metadataRows) {
             String resultIri = row.getString("result");
             String calculationIri = row.getString("calculation");
             CalculationMethod calculation = calculations.computeIfAbsent(calculationIri, CalculationMethod::new);
@@ -714,9 +722,52 @@ public class QueryClient {
                     unit.isBlank() ? "[-]" : unit));
         }
         setCalculationProperties(calculations);
-        JSONObject metadata = formatExposureResults(results, calculations, datasets, true,
-                dictionaryProfiles(results.stream().map(ExposureResult::getExposureIri).collect(Collectors.toSet())));
-        return metadata;
+        Map<String, JSONObject> profiles = useDictionary ? dictionaryProfiles(datasetsForResults(results)) : Map.of();
+        return formatExposureResults(results, calculations, datasets, true, profiles);
+    }
+
+    private static Set<String> datasetsForResults(List<ExposureResult> results) {
+        return results.stream().map(ExposureResult::getExposureIri).collect(Collectors.toSet());
+    }
+
+    private List<JSONObject> getTrajectoryResultMetadata(String pointIri, Set<String> resultIris) {
+        Map<String, JSONObject> rows = new HashMap<>();
+        Set<String> missing = new HashSet<>();
+        for (String resultIri : resultIris) {
+            JSONObject cached = resultMetadataCache.get(new ResultMetadataKey(pointIri, resultIri));
+            if (cached == null) {
+                missing.add(resultIri);
+            } else {
+                rows.put(resultIri, cached);
+            }
+        }
+        if (!missing.isEmpty()) {
+            ValuesPattern values = new ValuesPattern(SparqlBuilder.var("result"),
+                    missing.stream().map(Rdf::iri).collect(Collectors.toList()));
+            String query;
+            try (InputStream is = QueryClient.class.getResourceAsStream("result_query.sparql")) {
+                query = IOUtils.toString(is, StandardCharsets.UTF_8)
+                        .replace("[VALUES_CLAUSE]", values.getQueryString()).replace("[SUBJECT]", pointIri);
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to read result_query.sparql", e);
+            }
+
+            LOGGER.info("Executing query to get metadata of results");
+            JSONArray fetched = executeSparqlQuery(federateClient, query);
+            Map<String, JSONObject> fetchedByIri = new HashMap<>();
+            for (int i = 0; i < fetched.length(); i++) {
+                JSONObject row = fetched.getJSONObject(i);
+                if (fetchedByIri.putIfAbsent(row.getString("result"), row) != null) {
+                    throw new IllegalStateException("Multiple metadata rows for the same exposure result");
+                }
+            }
+            if (!fetchedByIri.keySet().equals(missing)) {
+                throw new IllegalStateException("Unexpected trajectory result metadata");
+            }
+            fetchedByIri.forEach((resultIri, row) -> rows.put(resultIri, resultMetadataCache.computeIfAbsent(
+                    new ResultMetadataKey(pointIri, resultIri), ignored -> row)));
+        }
+        return new ArrayList<>(rows.values());
     }
 
     /**
@@ -750,6 +801,10 @@ public class QueryClient {
 
     /** Bounds use the native numeric or Java time representation of the trajectory. */
     JSONArray getTimelineResults(String userId, String lower, String upper) {
+        return getTimelineResults(userId, lower, upper, false);
+    }
+
+    JSONArray getTimelineResults(String userId, String lower, String upper, boolean sql) {
         if (userId.isBlank() || userId.matches(".*[\\s<>\"{}|\\\\^`].*")) {
             throw new IllegalArgumentException("Token subject cannot form a user IRI");
         }
@@ -771,26 +826,47 @@ public class QueryClient {
         TimeBound lowerBound = TimeBound.parse(lower, timeClass);
         TimeBound upperBound = TimeBound.parse(upper, timeClass);
         validateBounds(lowerBound, upperBound);
+        if (!sql || points.isEmpty()) {
+            return assembleTimeline(points, lower, upper, lowerBound, upperBound, null);
+        }
+        try {
+            RemoteRDBStoreClient database = PostGISClient.getInstance().getRemoteStoreClient(Config.DATABASE);
+            try (Connection connection = database.getConnection()) {
+                connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                connection.setAutoCommit(false);
+                JSONArray results = assembleTimeline(points, lower, upper, lowerBound, upperBound, connection);
+                connection.commit();
+                return results;
+            }
+        } catch (SQLException e) {
+            throw new TimelineQueryException(e);
+        }
+    }
+
+    private JSONArray assembleTimeline(JSONArray points, String lower, String upper,
+            TimeBound lowerBound, TimeBound upperBound, Connection connection) {
+        boolean sql = connection != null;
         TimeBound suppliedBound = lowerBound != null ? lowerBound : upperBound;
         Boolean useNumericTime = suppliedBound == null ? null : suppliedBound.numeric;
         JSONArray observations = new JSONArray();
-        String template;
-        try (InputStream is = QueryClient.class.getResourceAsStream("timeline_trip_groups_query.sparql")) {
-            template = IOUtils.toString(is, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to read trip_groups_query.sparql", e);
-        }
+        String template = sql ? null : loadTimelineTripQuery();
         Boolean hasTrips = null;
+        Map<String, String> sqlTimeClasses = new HashMap<>();
+        TimeSeriesClient<Object> client = sql ? timelineTimeSeriesClient(points.getJSONObject(0).getString("point")) : null;
         for (int i = 0; i < points.length(); i++) {
             String pointIri = points.getJSONObject(i).getString("point");
             JSONObject measures = getTimelineMeasures(pointIri);
             boolean labelled = measures.has("trip");
-            String query;
-            if (labelled) {
-                query = template.replace("[TRIP_IRI]", measures.getString("trip"))
-                        .replace("[SESSION_IRI]", measures.getString("session"));
+            JSONArray rows;
+            if (sql) {
+                String pointTimeClass = getTimeClass(pointIri);
+                sqlTimeClasses.put(pointIri, pointTimeClass);
+                rows = readTimelineObservationsSql(connection, client, pointIri, measures, pointTimeClass,
+                        TimeBound.parse(lower, pointTimeClass), TimeBound.parse(upper, pointTimeClass));
             } else {
-                query = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> "
+                String query = labelled ? template.replace("[TRIP_IRI]", measures.getString("trip"))
+                        .replace("[SESSION_IRI]", measures.getString("session"))
+                        : "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> "
                         + "PREFIX time: <http://www.w3.org/2006/time#> "
                         + "PREFIX timeseries: <https://www.theworldavatar.com/kg/ontotimeseries/> "
                         + "SELECT DISTINCT ?timestamp ?time_number WHERE { "
@@ -798,8 +874,8 @@ public class QueryClient {
                         + "OPTIONAL { ?observation time:hasTime/time:inXSDDateTime ?timestamp . } "
                         + "OPTIONAL { ?observation time:hasTime/time:inTimePosition/time:numericPosition ?time_number . } "
                         + "[FILTER] }";
+                rows = fetchTimelineObservations(federateClient::executeQuery, query, lowerBound, upperBound);
             }
-            JSONArray rows = fetchTimelineObservations(federateClient::executeQuery, query, lowerBound, upperBound);
             if (!rows.isEmpty()) {
                 if (hasTrips != null && hasTrips != labelled) {
                     throw new IllegalArgumentException("Trajectory sources must either all have trip labels or all omit them");
@@ -813,19 +889,197 @@ public class QueryClient {
         boolean labelled = Boolean.TRUE.equals(hasTrips);
         JSONArray groups = labelled ? groupTripObservations(observations, useNumericTime, true)
                 : groupUnlabelledObservations(observations, useNumericTime);
+        Map<String, List<String>> exposureIrisByPoint = new HashMap<>();
         for (int i = 0; i < groups.length(); i++) {
             JSONObject group = groups.getJSONObject(i);
             JSONObject results = new JSONObject();
             JSONObject samples = group.getJSONObject("samples");
             for (String pointIri : samples.keySet()) {
-                mergeTimelineResults(results, getResultsTrajectory(pointIri, labelled ? group.getInt("trip") : null,
-                        NativeTime.fromJson(samples.getJSONObject(pointIri))));
+                NativeTime sampleTime = NativeTime.fromJson(samples.getJSONObject(pointIri));
+                JSONObject trajectoryResults = sql
+                        ? readTimelineExposureSql(connection, client,
+                                pointIri, sampleTime, sqlTimeClasses.get(pointIri),
+                                exposureIrisByPoint.computeIfAbsent(pointIri,
+                                        iri -> getRegisteredTimelineExposureIris(iri, client, connection)))
+                        : getResultsTrajectory(pointIri, labelled ? group.getInt("trip") : null, sampleTime, false);
+                mergeTimelineResults(results, trajectoryResults);
             }
             group.remove("samples");
             group.remove("sample_time");
             group.put("results", results);
         }
         return groups;
+    }
+
+    private List<String> getTimelineExposureIris(String pointIri) {
+        Variable result = SparqlBuilder.var("result");
+        SelectQuery query = Queries.SELECT();
+        Variable timeSeries = query.var();
+        query.select(result).distinct().where(
+                Rdf.iri(pointIri).has(HAS_TIME_SERIES, timeSeries),
+                result.has(HAS_TIME_SERIES, timeSeries).andIsA(PREFIX_EXPOSURE.iri("ExposureResult")))
+                .prefix(PREFIX_TIMESERIES, PREFIX_EXPOSURE);
+        JSONArray rows = executeSparqlQuery(federateClient, query.getQueryString());
+        List<String> iris = new ArrayList<>();
+        for (int i = 0; i < rows.length(); i++) {
+            iris.add(rows.getJSONObject(i).getString("result"));
+        }
+        return iris;
+    }
+
+    private List<String> getRegisteredTimelineExposureIris(String pointIri, TimeSeriesClient<Object> client,
+            Connection connection) {
+        List<String> iris = getTimelineExposureIris(pointIri);
+        try {
+            // A result may be published before its time-series registration exists.
+            return iris.stream().filter(iri -> client.checkDataHasTimeSeries(iri, connection)).toList();
+        } catch (RuntimeException e) {
+            throw new TimelineQueryException(e);
+        }
+    }
+
+    private JSONObject readTimelineExposureSql(Connection connection, TimeSeriesClient<Object> client,
+            String pointIri, NativeTime sampleTime, String timeClass, List<String> exposureIris) {
+        if (exposureIris.isEmpty()) {
+            return new JSONObject();
+        }
+        Map<String, Double> values = new HashMap<>();
+        Object time = sqlTimelineBound(TimeBound.parse(sampleTime.lexical, timeClass),
+                timeClass, RoundingMode.UNNECESSARY);
+        try {
+            for (String exposureIri : exposureIris) {
+                TimeSeries<Object> series = client.getTimeSeriesWithinBounds(
+                        List.of(exposureIri), time, time, connection);
+                for (Double value : series.getValuesAsDouble(exposureIri)) {
+                    if (value != null) {
+                        values.put(exposureIri, value);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            throw new TimelineQueryException(e);
+        }
+        return formatTrajectoryResults(pointIri, values, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private synchronized TimeSeriesClient<Object> timelineTimeSeriesClient(String pointIri) {
+        if (sqlTimelineClient != null) {
+            return sqlTimelineClient;
+        }
+        try {
+            sqlTimelineClient = (TimeSeriesClient<Object>) TimeSeriesClientFactory.getInstance(federateClient, List.of(pointIri));
+            return sqlTimelineClient;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new TimelineQueryException(e);
+        }
+    }
+
+    private static String loadTimelineTripQuery() {
+        try (InputStream is = QueryClient.class.getResourceAsStream("timeline_trip_groups_query.sparql")) {
+            return IOUtils.toString(is, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read timeline_trip_groups_query.sparql", e);
+        }
+    }
+
+    private JSONArray readTimelineObservationsSql(Connection connection, TimeSeriesClient<Object> client,
+            String pointIri, JSONObject measures, String timeClass, TimeBound lowerBound, TimeBound upperBound) {
+        validateBounds(lowerBound, upperBound);
+        Object start = sqlTimelineBound(lowerBound, timeClass, RoundingMode.CEILING);
+        Object end = sqlTimelineBound(upperBound, timeClass, RoundingMode.FLOOR);
+        if (start instanceof Instant && end instanceof Instant && ((Instant) start).isAfter((Instant) end)) {
+            return new JSONArray();
+        }
+        String tripIri = measures.optString("trip", null);
+        String sessionIri = measures.optString("session", null);
+        try {
+            String observationIri = tripIri == null ? pointIri : tripIri;
+            TimeSeries<Object> observations = client.getTimeSeriesWithinBounds(
+                    List.of(observationIri), start, end, connection);
+            TimeSeries<Object> sessions = null;
+            if (tripIri != null && !observations.getTimes().isEmpty()) {
+                sessions = client.getTimeSeriesWithinBounds(List.of(sessionIri), start, end, connection);
+            }
+            return sqlTimelineRows(observations, tripIri, sessions, sessionIri);
+        } catch (RuntimeException e) {
+            throw new TimelineQueryException(e);
+        }
+    }
+
+    static JSONArray sqlTimelineRows(TimeSeries<?> observations, String tripIri,
+            TimeSeries<?> sessions, String sessionIri) {
+        Map<Object, String> sessionsByTime = new HashMap<>();
+        if (sessions != null) {
+            List<String> sessionIds = sessions.getValuesAsString(sessionIri);
+            for (int i = 0; i < sessions.getTimes().size(); i++) {
+                String sessionId = sessionIds.get(i);
+                if (sessionId == null || sessionId.isBlank()) {
+                    continue;
+                }
+                String previous = sessionsByTime.putIfAbsent(sessions.getTimes().get(i), sessionId);
+                if (previous != null && !previous.equals(sessionId)) {
+                    throw new IllegalStateException("Conflicting session IDs for the same observation");
+                }
+            }
+        }
+        List<Integer> trips = tripIri == null ? List.of() : observations.getValuesAsInteger(tripIri);
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < observations.getTimes().size(); i++) {
+            Object time = observations.getTimes().get(i);
+            JSONObject row = sqlTimelineTime(time);
+            if (tripIri != null) {
+                String session = sessionsByTime.get(time);
+                if (session == null || session.isBlank()) {
+                    throw new IllegalStateException("Every timeline observation must have an aligned session ID");
+                }
+                row.put("trip", trips.get(i)).put("session", session);
+            }
+            rows.put(row);
+        }
+        return rows;
+    }
+
+    private static Object sqlTimelineBound(TimeBound bound, String timeClass, RoundingMode rounding) {
+        if (bound == null || !bound.numeric) {
+            return bound == null ? null : bound.timestamp;
+        }
+        try {
+            if (Instant.class.getName().equals(timeClass)) {
+                return Instant.ofEpochMilli(bound.number.movePointRight(3).setScale(0, rounding).longValueExact());
+            }
+            switch (timeClass) {
+                case "java.lang.Double":
+                    return bound.number.doubleValue();
+                case "java.lang.Float":
+                    return bound.number.floatValue();
+                case "java.lang.Long":
+                    return bound.number.setScale(0, rounding).longValueExact();
+                case "java.lang.Integer":
+                    return bound.number.setScale(0, rounding).intValueExact();
+                case "java.math.BigDecimal":
+                    return bound.number;
+                default:
+                    throw new IllegalArgumentException("Unsupported numeric time class " + timeClass);
+            }
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException("Numeric bound cannot be represented as " + timeClass, e);
+        }
+    }
+
+    private static JSONObject sqlTimelineTime(Object time) {
+        JSONObject row = new JSONObject();
+        if (time instanceof Instant) {
+            // Sensor Logger publishes numeric observation time in epoch seconds at millisecond precision.
+            return row.put("time_number", BigDecimal.valueOf(((Instant) time).toEpochMilli(), 3))
+                    .put("timestamp", time.toString());
+        }
+        if (time instanceof Number) {
+            return row.put("time_number", time);
+        }
+        String timestamp = time instanceof TemporalAccessor
+                ? DateTimeFormatter.ISO_DATE_TIME.format((TemporalAccessor) time) : time.toString();
+        return row.put("timestamp", timestamp);
     }
 
     static JSONArray fetchTimelineObservations(Function<String, JSONArray> execute, String template,
@@ -967,6 +1221,15 @@ public class QueryClient {
     }
 
     private JSONObject getTimelineMeasures(String pointIri) {
+        JSONObject measures = timelineMeasuresByPoint.computeIfAbsent(pointIri, iri -> {
+            JSONObject fetched = queryTimelineMeasures(iri);
+            // Trip Agent can add a trip measure after a trajectory has been seen.
+            return fetched.has("trip") ? fetched : null;
+        });
+        return measures == null ? new JSONObject() : measures;
+    }
+
+    private JSONObject queryTimelineMeasures(String pointIri) {
         String query = "SELECT DISTINCT ?trip ?session WHERE { "
                 + Rdf.iri(pointIri).getQueryString()
                 + " <https://www.theworldavatar.com/kg/ontotimeseries/hasTimeSeries> ?ts . "
@@ -1010,6 +1273,10 @@ public class QueryClient {
     }
 
     private String getTimeClass(String pointIri) {
+        return timeClassesByPoint.computeIfAbsent(pointIri, this::queryTimeClass);
+    }
+
+    private String queryTimeClass(String pointIri) {
         SelectQuery query = Queries.SELECT();
         Variable timeClass = query.var();
         Variable timeSeries = query.var();

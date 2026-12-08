@@ -24,7 +24,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 @WebServlet(urlPatterns = { ExposureFeatureInfoAgent.STANDARD_ROUTE, ExposureFeatureInfoAgent.TRAJECTORY_ROUTE,
-        ExposureFeatureInfoAgent.SQL_ROUTE, ExposureFeatureInfoAgent.TIMELINE_ROUTE,
+        ExposureFeatureInfoAgent.SQL_ROUTE, ExposureFeatureInfoAgent.TIMELINE_ROUTE, ExposureFeatureInfoAgent.SQL_TIMELINE_ROUTE,
         ExposureFeatureInfoAgent.DATASETS_ROUTE, ExposureFeatureInfoAgent.GVI_ROUTE, ExposureFeatureInfoAgent.DICTIONARY_ROUTE })
 public class ExposureFeatureInfoAgent extends HttpServlet {
     private static final Logger LOGGER = LogManager.getLogger(ExposureFeatureInfoAgent.class);
@@ -32,6 +32,7 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
     static final String SQL_ROUTE = "/sql/feature-info-agent/get";
     static final String TRAJECTORY_ROUTE = "/trajectory/feature-info-agent/get";
     static final String TIMELINE_ROUTE = "/timeline";
+    static final String SQL_TIMELINE_ROUTE = "/sql/timeline";
     static final String DATASETS_ROUTE = "/timeline/getDatasets";
     static final String GVI_ROUTE = "/gvi/feature-info-agent/get";
     static final String DICTIONARY_ROUTE = "/dictionary/metadata";
@@ -69,12 +70,18 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
             return;
         }
         String iri = req.getParameter("iri");
-        LOGGER.info("Received request for iri = <{}>", iri);
+        if (iri == null) {
+            LOGGER.info("Received GET {}", req.getServletPath());
+        } else {
+            LOGGER.info("Received GET {} for iri = <{}>", req.getServletPath(), iri);
+        }
 
         JSONObject response = new JSONObject();
         JSONArray arrayResponse = null;
         int status = Response.Status.OK.getStatusCode();
-        if (req.getServletPath().equals(TIMELINE_ROUTE)
+        boolean sqlTimeline = SQL_TIMELINE_ROUTE.equals(req.getServletPath());
+        boolean timeline = sqlTimeline || TIMELINE_ROUTE.equals(req.getServletPath());
+        if (timeline
                 || req.getServletPath().equals(DATASETS_ROUTE)) {
             try {
                 String userId = timelineAuthentication.authenticate(req.getHeader("Authorization"));
@@ -82,16 +89,16 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
                     arrayResponse = queryClient.getDatasets(req.getParameter("rdf_type"));
                 } else {
                     arrayResponse = queryClient.getTimelineResults(userId,
-                            req.getParameter("lowerbound"), req.getParameter("upperbound"));
+                            req.getParameter("lowerbound"), req.getParameter("upperbound"), sqlTimeline);
                 }
             } catch (TimelineAuthentication.AuthenticationException e) {
                 status = Response.Status.UNAUTHORIZED.getStatusCode();
                 resp.setHeader("WWW-Authenticate", "Bearer");
                 response.put("error", e.getMessage());
             } catch (QueryClient.SparqlQueryException e) {
-                LOGGER.error("SPARQL query failed for {}", req.getServletPath(), e);
+                LOGGER.error("Query failed for {}", req.getServletPath(), e);
                 status = HttpServletResponse.SC_BAD_GATEWAY;
-                if (TIMELINE_ROUTE.equals(req.getServletPath())) {
+                if (timeline) {
                     response.put("error", "Timeline query failed before all data could be retrieved")
                             .put("incomplete", true);
                 } else {
