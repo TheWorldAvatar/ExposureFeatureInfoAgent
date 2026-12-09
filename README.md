@@ -15,6 +15,11 @@ This agent is designed to be deployed on <https://github.com/TheWorldAvatar/hd4-
 
 ## Routes
 
+GET routes share a limit of four active requests per running agent instance. Set
+`MAX_CONCURRENT_GET_REQUESTS` to a positive integer to override the limit. If it is unset,
+the agent uses the previous `SQL_TIMELINE_MAX_CONCURRENT_REQUESTS` setting when provided.
+When all slots are in use, GET requests receive HTTP 503 with `Retry-After: 1` (seconds).
+
 1) /feature-info-agent/get
 
     Mandatory parameter: iri
@@ -46,6 +51,10 @@ This agent is designed to be deployed on <https://github.com/TheWorldAvatar/hd4-
     This is for trajectory based calculations where results are instantiated as time series.
 
 4) /timeline
+
+    The alternative `/sql/timeline` accepts the same parameters and bearer token. It reads
+    trajectory observations and sampled exposure values through `TimeSeriesClient` on one PostgreSQL
+    connection per request, using `DATABASE` (default `postgres`). SPARQL handles ownership, measure discovery, and metadata.
 
     Optional parameters:
     - `lowerbound`

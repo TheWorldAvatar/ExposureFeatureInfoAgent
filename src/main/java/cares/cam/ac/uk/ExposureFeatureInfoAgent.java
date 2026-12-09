@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,6 +40,7 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
     private static final Pattern GVI_PARAMETER = Pattern.compile("^(\\d{4})_(h[1-5])_ge$");
     QueryClient queryClient;
     private final TimelineAuthentication timelineAuthentication = new TimelineAuthentication();
+    private final Semaphore getRequestSlots = new Semaphore(Config.MAX_CONCURRENT_GET_REQUESTS);
 
     @Override
     public void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
@@ -63,12 +65,28 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
     }
 
     @Override
-    public void doGet(HttpServletRequest req, HttpServletResponse resp) {
+    public void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         if (DICTIONARY_ROUTE.equals(req.getServletPath())) {
             resp.setStatus(HttpServletResponse.SC_METHOD_NOT_ALLOWED);
             resp.setHeader("Allow", "POST");
             return;
         }
+        if (!getRequestSlots.tryAcquire()) {
+            resp.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+            resp.setHeader("Retry-After", "1");
+            resp.setContentType("application/json");
+            resp.setCharacterEncoding("UTF-8");
+            resp.getWriter().write(new JSONObject().put("error", "Agent is busy. Try again shortly.").toString());
+            return;
+        }
+        try {
+            handleGet(req, resp);
+        } finally {
+            getRequestSlots.release();
+        }
+    }
+
+    private void handleGet(HttpServletRequest req, HttpServletResponse resp) {
         String iri = req.getParameter("iri");
         if (iri == null) {
             LOGGER.info("Received GET {}", req.getServletPath());
