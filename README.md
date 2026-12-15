@@ -16,8 +16,7 @@ This agent is designed to be deployed on <https://github.com/TheWorldAvatar/hd4-
 ## Routes
 
 GET routes share a limit of four active requests per running agent instance. Set
-`MAX_CONCURRENT_GET_REQUESTS` to a positive integer to override the limit. If it is unset,
-the agent uses the previous `SQL_TIMELINE_MAX_CONCURRENT_REQUESTS` setting when provided.
+`MAX_CONCURRENT_GET_REQUESTS` to a positive integer to override the limit.
 When all slots are in use, GET requests receive HTTP 503 with `Retry-After: 1` (seconds).
 
 1) /feature-info-agent/get

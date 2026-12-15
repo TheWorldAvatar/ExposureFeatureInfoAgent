@@ -8,8 +8,7 @@ public class Config {
     public static final int MAX_CONCURRENT_GET_REQUESTS = getConcurrencyLimit();
 
     private static int getConcurrencyLimit() {
-        String value = System.getenv().getOrDefault("MAX_CONCURRENT_GET_REQUESTS",
-                System.getenv().getOrDefault("SQL_TIMELINE_MAX_CONCURRENT_REQUESTS", "4"));
+        String value = System.getenv().getOrDefault("MAX_CONCURRENT_GET_REQUESTS", "4");
         try {
             int limit = Integer.parseInt(value.trim());
             if (limit > 0) {
