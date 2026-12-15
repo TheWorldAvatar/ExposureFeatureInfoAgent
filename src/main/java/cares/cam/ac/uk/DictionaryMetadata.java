@@ -50,7 +50,8 @@ final class DictionaryMetadata {
     }
 
     static JSONObject read(RemoteStoreClient store, String dataset) {
-        JSONArray rows = store.executeQuery("SELECT ?config WHERE { " + iri(dataset) + " <" + PROPERTY + "> ?config }");
+        JSONArray rows = QueryClient.executeSparqlQuery(store,
+                "SELECT ?config WHERE { " + iri(dataset) + " <" + PROPERTY + "> ?config }");
         if (rows.length() > 1) throw new IllegalArgumentException("Conflicting naming configurations for " + dataset);
         return rows.isEmpty() ? null : new JSONObject(rows.getJSONObject(0).getString("config"));
     }

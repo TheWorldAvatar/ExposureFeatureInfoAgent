@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,7 +25,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 @WebServlet(urlPatterns = { ExposureFeatureInfoAgent.STANDARD_ROUTE, ExposureFeatureInfoAgent.TRAJECTORY_ROUTE,
-        ExposureFeatureInfoAgent.SQL_ROUTE, ExposureFeatureInfoAgent.TIMELINE_ROUTE,
+        ExposureFeatureInfoAgent.SQL_ROUTE, ExposureFeatureInfoAgent.TIMELINE_ROUTE, ExposureFeatureInfoAgent.SQL_TIMELINE_ROUTE,
         ExposureFeatureInfoAgent.DATASETS_ROUTE, ExposureFeatureInfoAgent.GVI_ROUTE, ExposureFeatureInfoAgent.DICTIONARY_ROUTE })
 public class ExposureFeatureInfoAgent extends HttpServlet {
     private static final Logger LOGGER = LogManager.getLogger(ExposureFeatureInfoAgent.class);
@@ -32,12 +33,14 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
     static final String SQL_ROUTE = "/sql/feature-info-agent/get";
     static final String TRAJECTORY_ROUTE = "/trajectory/feature-info-agent/get";
     static final String TIMELINE_ROUTE = "/timeline";
+    static final String SQL_TIMELINE_ROUTE = "/sql/timeline";
     static final String DATASETS_ROUTE = "/timeline/getDatasets";
     static final String GVI_ROUTE = "/gvi/feature-info-agent/get";
     static final String DICTIONARY_ROUTE = "/dictionary/metadata";
     private static final Pattern GVI_PARAMETER = Pattern.compile("^(\\d{4})_(h[1-5])_ge$");
     QueryClient queryClient;
     private final TimelineAuthentication timelineAuthentication = new TimelineAuthentication();
+    private final Semaphore getRequestSlots = new Semaphore(Config.MAX_CONCURRENT_GET_REQUESTS);
 
     @Override
     public void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
@@ -62,19 +65,41 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
     }
 
     @Override
-    public void doGet(HttpServletRequest req, HttpServletResponse resp) {
+    public void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         if (DICTIONARY_ROUTE.equals(req.getServletPath())) {
             resp.setStatus(HttpServletResponse.SC_METHOD_NOT_ALLOWED);
             resp.setHeader("Allow", "POST");
             return;
         }
+        if (!getRequestSlots.tryAcquire()) {
+            resp.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+            resp.setHeader("Retry-After", "1");
+            resp.setContentType("application/json");
+            resp.setCharacterEncoding("UTF-8");
+            resp.getWriter().write(new JSONObject().put("error", "Agent is busy. Try again shortly.").toString());
+            return;
+        }
+        try {
+            handleGet(req, resp);
+        } finally {
+            getRequestSlots.release();
+        }
+    }
+
+    private void handleGet(HttpServletRequest req, HttpServletResponse resp) {
         String iri = req.getParameter("iri");
-        LOGGER.info("Received request for iri = <{}>", iri);
+        if (iri == null) {
+            LOGGER.info("Received GET {}", req.getServletPath());
+        } else {
+            LOGGER.info("Received GET {} for iri = <{}>", req.getServletPath(), iri);
+        }
 
         JSONObject response = new JSONObject();
         JSONArray arrayResponse = null;
         int status = Response.Status.OK.getStatusCode();
-        if (req.getServletPath().equals(TIMELINE_ROUTE)
+        boolean sqlTimeline = SQL_TIMELINE_ROUTE.equals(req.getServletPath());
+        boolean timeline = sqlTimeline || TIMELINE_ROUTE.equals(req.getServletPath());
+        if (timeline
                 || req.getServletPath().equals(DATASETS_ROUTE)) {
             try {
                 String userId = timelineAuthentication.authenticate(req.getHeader("Authorization"));
@@ -82,12 +107,21 @@ public class ExposureFeatureInfoAgent extends HttpServlet {
                     arrayResponse = queryClient.getDatasets(req.getParameter("rdf_type"));
                 } else {
                     arrayResponse = queryClient.getTimelineResults(userId,
-                            req.getParameter("lowerbound"), req.getParameter("upperbound"));
+                            req.getParameter("lowerbound"), req.getParameter("upperbound"), sqlTimeline);
                 }
             } catch (TimelineAuthentication.AuthenticationException e) {
                 status = Response.Status.UNAUTHORIZED.getStatusCode();
                 resp.setHeader("WWW-Authenticate", "Bearer");
                 response.put("error", e.getMessage());
+            } catch (QueryClient.SparqlQueryException e) {
+                LOGGER.error("Query failed for {}", req.getServletPath(), e);
+                status = HttpServletResponse.SC_BAD_GATEWAY;
+                if (timeline) {
+                    response.put("error", "Timeline query failed before all data could be retrieved")
+                            .put("incomplete", true);
+                } else {
+                    response.put("error", "Dataset query failed");
+                }
             } catch (IllegalArgumentException e) {
                 status = Response.Status.BAD_REQUEST.getStatusCode();
                 response.put("error", e.getMessage());
