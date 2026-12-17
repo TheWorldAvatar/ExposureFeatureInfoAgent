@@ -62,6 +62,8 @@ import com.cmclinnovations.stack.clients.blazegraph.BlazegraphClient;
 import com.cmclinnovations.stack.clients.ontop.OntopClient;
 import com.cmclinnovations.stack.clients.postgis.PostGISClient;
 import com.cmclinnovations.stack.clients.rdf4j.Rdf4jClient;
+import com.cmclinnovations.stack.services.Rdf4jService;
+import java.util.function.Predicate;
 
 import cares.cam.ac.uk.classes.CalculationMethod;
 import cares.cam.ac.uk.classes.ExposureResult;
@@ -215,7 +217,7 @@ public class QueryClient {
     }
 
     JSONArray getDatasets(String rdfType) {
-        return executeSparqlQuery(federateClient, buildDatasetsQuery(rdfType));
+        return queryOutgoing(buildDatasetsQuery(rdfType));
     }
 
     static String buildDatasetsQuery(String rdfType) {
@@ -553,7 +555,8 @@ public class QueryClient {
                     filters, calculation.has(HAS_COLUMN_NAME, columnNameVar).optional(), vPattern)
                     .prefix(PREFIX_EXPOSURE).distinct();
             RemoteStoreClient store = Config.NAMESPACE != null ? blazegraphClient : federateClient;
-            JSONArray rows = executeSparqlQuery(store, query.getQueryString());
+            JSONArray rows = store == federateClient ? queryOutgoing(query.getQueryString())
+                    : executeSparqlQuery(store, query.getQueryString());
             Map<String, List<JSONObject>> fetched = new HashMap<>();
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.getJSONObject(i);
@@ -608,7 +611,7 @@ public class QueryClient {
 
         query.where(exposureVar.has(RDFS.LABEL, labelVar), valuesPattern);
 
-        JSONArray queryResult = executeSparqlQuery(federateClient, query.getQueryString());
+        JSONArray queryResult = queryOutgoing(query.getQueryString());
 
         Map<String, String> exposureMap = new HashMap<>();
         for (int i = 0; i < queryResult.length(); i++) {
@@ -688,7 +691,7 @@ public class QueryClient {
         }
 
         LOGGER.info("Executing time series query");
-        JSONArray queryResult = executeSparqlQuery(federateClient, query1);
+        JSONArray queryResult = queryOutgoing(query1);
 
         Map<String, Double> resultToValueMap = new HashMap<>();
 
@@ -753,7 +756,7 @@ public class QueryClient {
             }
 
             LOGGER.info("Executing query to get metadata of results");
-            JSONArray fetched = executeSparqlQuery(federateClient, query);
+            JSONArray fetched = queryOutgoing(query, results -> missingMetadata(results, missing));
             Map<String, JSONObject> fetchedByIri = new HashMap<>();
             for (int i = 0; i < fetched.length(); i++) {
                 JSONObject row = fetched.getJSONObject(i);
@@ -791,7 +794,7 @@ public class QueryClient {
         query.where(Rdf.iri(trajectoryIri).has(HAS_TIME_SERIES, timeseriesVar),
                 tripVar.has(HAS_TIME_SERIES, timeseriesVar).andIsA(TRIP)).prefix(PREFIX_TIMESERIES, PREFIX_EXPOSURE);
 
-        JSONArray queryResult = executeSparqlQuery(federateClient, query.getQueryString());
+        JSONArray queryResult = queryOutgoing(query.getQueryString());
 
         if (queryResult.isEmpty()) {
             return null;
@@ -818,7 +821,7 @@ public class QueryClient {
                 Rdf.iri(person).has(Rdf.iri("https://www.theworldavatar.com/kg/sensorloggerapp/hasA"), device),
                 device.has(Rdf.iri("https://saref.etsi.org/core/consistsOf"), sensor),
                 sensor.has(Rdf.iri("https://www.theworldavatar.com/kg/ontodevice/hasGeoLocation"), point));
-        JSONArray points = executeSparqlQuery(federateClient, ownership.getQueryString());
+        JSONArray points = queryOutgoing(ownership.getQueryString());
         boolean needsTimeClass = isNonNumericBound(lower) || isNonNumericBound(upper);
         String timeClass = needsTimeClass && !points.isEmpty()
                 ? getTimeClass(points.getJSONObject(0).getString("point"))
@@ -874,7 +877,7 @@ public class QueryClient {
                         + "OPTIONAL { ?observation time:hasTime/time:inXSDDateTime ?timestamp . } "
                         + "OPTIONAL { ?observation time:hasTime/time:inTimePosition/time:numericPosition ?time_number . } "
                         + "[FILTER] }";
-                rows = fetchTimelineObservations(federateClient::executeQuery, query, lowerBound, upperBound);
+                rows = fetchTimelineObservations(this::queryOutgoingRange, query, lowerBound, upperBound);
             }
             if (!rows.isEmpty()) {
                 if (hasTrips != null && hasTrips != labelled) {
@@ -919,7 +922,7 @@ public class QueryClient {
                 Rdf.iri(pointIri).has(HAS_TIME_SERIES, timeSeries),
                 result.has(HAS_TIME_SERIES, timeSeries).andIsA(PREFIX_EXPOSURE.iri("ExposureResult")))
                 .prefix(PREFIX_TIMESERIES, PREFIX_EXPOSURE);
-        JSONArray rows = executeSparqlQuery(federateClient, query.getQueryString());
+        JSONArray rows = queryOutgoing(query.getQueryString());
         List<String> iris = new ArrayList<>();
         for (int i = 0; i < rows.length(); i++) {
             iris.add(rows.getJSONObject(i).getString("result"));
@@ -1168,19 +1171,66 @@ public class QueryClient {
                 ? OffsetDateTime.from(parsed) : LocalDateTime.from(parsed));
     }
 
+    static boolean missingMetadata(JSONArray results, Set<String> expected) {
+        Set<String> absent = new HashSet<>(expected);
+        for (int i = 0; i < results.length(); i++) {
+            absent.remove(results.getJSONObject(i).getString("result"));
+        }
+        return !absent.isEmpty();
+    }
+
+    private static Long lastRefresh;
+
+    private static synchronized void refreshOutgoing() {
+        if (lastRefresh != null && System.nanoTime() - lastRefresh < 60_000_000_000L) return;
+        LOGGER.warn("Refreshing RDF4J outgoing repository cache before retry");
+        try {
+            Rdf4jClient.getInstance().refreshRepositoryCache(Rdf4jService.OUT_STACK_REPO_ID);
+        } catch (Exception failure) {
+            LOGGER.warn("Outgoing cache refresh failed, continuing query recovery", failure);
+        } finally {
+            lastRefresh = System.nanoTime();
+        }
+    }
+
+    private JSONArray queryOutgoing(String query) {
+        return queryOutgoing(query, rows -> false);
+    }
+
+    private JSONArray queryOutgoing(String query, Predicate<JSONArray> missingRequiredData) {
+        return retrySparqlQuery(federateClient::executeQuery, query, QueryClient::refreshOutgoing, missingRequiredData);
+    }
+
+    // Preserve the exception type expected by range splitting.
+    private JSONArray queryOutgoingRange(String query) {
+        try {
+            return federateClient.executeQuery(query);
+        } catch (RuntimeException failure) {
+            if (!isRetryableSparqlFailure(failure)) throw failure;
+            refreshOutgoing();
+            return federateClient.executeQuery(query);
+        }
+    }
     static JSONArray executeSparqlQuery(RemoteStoreClient store, String query) {
         return retrySparqlQuery(store::executeQuery, query);
     }
 
     static JSONArray retrySparqlQuery(Function<String, JSONArray> execute, String query) {
+        return retrySparqlQuery(execute, query, () -> {}, rows -> false);
+    }
+
+    static JSONArray retrySparqlQuery(Function<String, JSONArray> execute, String query,
+            Runnable refresh, Predicate<JSONArray> missingRequiredData) {
         final int maxAttempts = 3;
         for (int attempt = 1; ; attempt++) {
+            JSONArray rows;
             try {
-                return execute.apply(query);
+                rows = execute.apply(query);
             } catch (RuntimeException error) {
                 if (attempt == maxAttempts || !isRetryableSparqlFailure(error)) {
                     throw new SparqlQueryException(error);
                 }
+                if (attempt == 1) refresh.run();
                 LOGGER.warn("SPARQL query failed on attempt {} of {}; retrying", attempt, maxAttempts);
                 try {
                     Thread.sleep(250L * attempt);
@@ -1188,7 +1238,11 @@ public class QueryClient {
                     Thread.currentThread().interrupt();
                     throw new SparqlQueryException(interrupted);
                 }
+                continue;
             }
+            if (attempt != 1 || !missingRequiredData.test(rows)) return rows;
+            LOGGER.warn("Required metadata missing from outgoing query, retrying");
+            refresh.run();
         }
     }
 
@@ -1237,7 +1291,7 @@ public class QueryClient {
                 + "a <https://www.theworldavatar.com/kg/ontoexposure/Trip> . "
                 + "OPTIONAL { ?session <https://www.theworldavatar.com/kg/ontotimeseries/hasTimeSeries> ?ts ; "
                 + "a <https://www.theworldavatar.com/kg/ontodevice/SessionID> . } } }";
-        JSONArray result = executeSparqlQuery(federateClient, query);
+        JSONArray result = queryOutgoing(query, JSONArray::isEmpty);
         if (result.length() != 1) {
             throw new IllegalStateException("Timeline trajectory has missing or ambiguous measures: " + pointIri);
         }
@@ -1283,7 +1337,7 @@ public class QueryClient {
         query.select(timeClass).where(
                 Rdf.iri(pointIri).has(HAS_TIME_SERIES, timeSeries),
                 timeSeries.has(HAS_TIME_CLASS, timeClass)).prefix(PREFIX_TIMESERIES).distinct();
-        JSONArray result = executeSparqlQuery(federateClient, query.getQueryString());
+        JSONArray result = queryOutgoing(query.getQueryString(), JSONArray::isEmpty);
         if (result.length() != 1) {
             throw new IllegalStateException("Point IRI must declare exactly one time class: " + pointIri);
         }
@@ -1376,7 +1430,7 @@ public class QueryClient {
             throw new IllegalStateException("Failed to read trip_groups_query.sparql", e);
         }
         // The SPARQL filter is inclusive and uses the native numeric representation.
-        JSONArray groups = groupTripObservations(executeSparqlQuery(federateClient, query), true);
+        JSONArray groups = groupTripObservations(queryOutgoing(query), true);
         for (int i = 0; i < groups.length(); i++) {
             JSONObject group = groups.getJSONObject(i);
             NativeTime sampleTime = NativeTime.fromJson(group.getJSONObject("sample_time"));
